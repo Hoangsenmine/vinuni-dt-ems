@@ -8,6 +8,11 @@ const STATE = {
   currentStep15: 72, // 18:00
   currentStrategy: "Proposed",
   playTimer: null,
+  topoMode: "replay", // "replay" | "live"
+  edgeSimTimer: null,
+  edgeSimMinute: 540, // 09:00
+  liveSource: null,
+  lastLiveState: null,
 };
 
 const fmtNum = (val, dec = 1) =>
@@ -107,6 +112,156 @@ async function updateTopologyView() {
   document.getElementById("svg-ac2").textContent = `${fmtNum(dayData.chargers_15m["AC-02"][idx], 1)} kW`;
   document.getElementById("svg-ac3").textContent = `${fmtNum(dayData.chargers_15m["AC-03"][idx], 1)} kW`;
   document.getElementById("svg-dc1").textContent = `${fmtNum(dayData.chargers_15m["DC-01"][idx], 1)} kW`;
+}
+
+function renderLiveTopologyPacket(liveState) {
+  STATE.lastLiveState = liveState;
+  if (STATE.topoMode !== "live") return;
+
+  const badge = document.getElementById("live-aoi-badge");
+  const panel = document.getElementById("live-stream-panel");
+  panel.classList.remove("hidden");
+
+  if (!liveState || !liveState.latest) {
+    badge.textContent = "Đang chờ gói Edge (POST /api/telemetry/ingest)...";
+    document.getElementById("live-stream-count").textContent = "0 gói · Chưa có dữ liệu";
+    return;
+  }
+
+  const p = liveState.latest;
+  const aoi = liveState.aoi_live_sec ?? 0;
+  const isStale = p.anomaly && p.anomaly.status !== "healthy";
+  badge.textContent = `${p.hhmmss} · AoI ${fmtNum(aoi, 1)}s · ${liveState.packet_count} gói (${p.source})`;
+
+  document.getElementById("kpi-pv").textContent = `${fmtNum(p.pv_kw, 1)} kW`;
+  document.getElementById("kpi-pv-sub").textContent = `Live Edge · AC limit: 50 kW`;
+  document.getElementById("kpi-ev").textContent = `${fmtNum(p.ev_kw, 1)} kW`;
+  document.getElementById("kpi-bess").textContent = `${p.bess_kw >= 0 ? "+" : ""}${fmtNum(p.bess_kw, 1)} kW`;
+  document.getElementById("kpi-bess-sub").textContent = `SoC: ${fmtNum(p.bess_soc_kwh, 1)} kWh (${fmtNum(p.bess_soc_pct, 0)}%)`;
+  document.getElementById("kpi-grid").textContent = `${fmtNum(p.grid_kw, 1)} kW`;
+  document.getElementById("kpi-grid-sub").textContent = `Tải lưới: ${fmtNum((100 * p.grid_kw) / 173, 1)}% / 173 kW`;
+
+  const syncEl = document.getElementById("kpi-sync");
+  syncEl.textContent = isStale ? "STALE WARN" : "LIVE SYNC";
+  syncEl.className = `kpi-val ${isStale ? "" : "emerald"}`;
+  document.getElementById("kpi-sync-sub").textContent =
+    `Raw: ${fmtNum(p.soc_raw_kwh, 1)} kWh · E_ref: ${fmtNum(p.e_ref_kwh, 1)} kWh`;
+
+  // Update SVG diagram
+  document.getElementById("svg-grid-kw").textContent = `${fmtNum(p.grid_kw, 1)} kW`;
+  document.getElementById("svg-pv-kw").textContent = `${fmtNum(p.pv_kw, 1)} kW`;
+  document.getElementById("svg-pv-cur").textContent = `Live AoI: ${fmtNum(aoi, 1)} s`;
+  document.getElementById("svg-bess-kw").textContent =
+    p.bess_kw > 0.1 ? `Xả +${fmtNum(p.bess_kw, 1)} kW` : p.bess_kw < -0.1 ? `Sạc ${fmtNum(-p.bess_kw, 1)} kW` : "Chờ (0.0 kW)";
+  document.getElementById("svg-soc-bar").setAttribute("width", String(Math.max(4, Math.min(126, (p.bess_soc_pct / 100) * 126))));
+  document.getElementById("svg-soc-txt").textContent = `SoC: ${fmtNum(p.bess_soc_kwh, 1)} kWh (${fmtNum(p.bess_soc_pct, 0)}%)`;
+  document.getElementById("svg-pv-lim").textContent = `P_lim PV: ${fmtNum(p.mpc.pv_inverter_limit_kw, 1)} kW`;
+
+  document.getElementById("svg-ac1").textContent = `${fmtNum(p.ev_chargers_kw[0], 1)} kW`;
+  document.getElementById("svg-ac2").textContent = `${fmtNum(p.ev_chargers_kw[1], 1)} kW`;
+  document.getElementById("svg-ac3").textContent = `${fmtNum(p.ev_chargers_kw[2], 1)} kW`;
+  document.getElementById("svg-dc1").textContent = `${fmtNum(p.ev_chargers_kw[3], 1)} kW`;
+
+  // Update Shadow Setpoints card with live MPC result
+  const b = p.mpc.recommended_bess_kw;
+  document.getElementById("sp-bess").textContent = `${b >= 0 ? "+" : ""}${fmtNum(b, 2)} kW`;
+  document.getElementById("sp-grid").textContent = `${fmtNum(p.mpc.recommended_grid_kw, 2)} kW`;
+  document.getElementById("sp-pvlim").textContent = `${fmtNum(p.mpc.pv_inverter_limit_kw, 2)} kW`;
+  document.getElementById("sp-ms").textContent = `${fmtNum(p.mpc.solve_ms, 2)} ms`;
+
+  // Update interlock warning if stale SoC or AoI detected
+  const ilBox = document.getElementById("interlock-box");
+  if (p.anomaly && p.anomaly.alerts && p.anomaly.alerts.length > 0) {
+    ilBox.innerHTML =
+      p.anomaly.alerts.map((a) => `<div class="il-item warn">[${a.code}] ${a.message}</div>`).join("") +
+      `<div class="il-item ok">OT Local Interlocks giữ quyền ưu tiên</div>`;
+  } else {
+    ilBox.innerHTML = `
+      <div class="il-item ok">SoC trong dải an toàn (20%–100%)</div>
+      <div class="il-item ok">Công suất lưới &le; 173 kW &amp; Zero Export</div>
+      <div class="il-item ok">OT Local Interlocks giữ quyền ưu tiên</div>`;
+  }
+
+  // Rolling live Plotly chart
+  const hist = liveState.history || [];
+  document.getElementById("live-stream-count").textContent = `${hist.length} gói gần nhất · SQLite Ring Buffer`;
+  const xs = hist.map((h) => h.hhmmss);
+  Plotly.react(
+    "chart-live-stream",
+    [
+      { x: xs, y: hist.map((h) => h.pv_kw), name: "PV (kW)", type: "scatter", mode: "lines+markers", line: { color: "#D97706", width: 2 } },
+      { x: xs, y: hist.map((h) => h.ev_kw), name: "Tải EV (kW)", type: "scatter", mode: "lines+markers", line: { color: "#10B981", width: 2 } },
+      { x: xs, y: hist.map((h) => h.grid_kw), name: "Mua lưới (kW)", type: "scatter", mode: "lines+markers", line: { color: "#2563EB", width: 2 } },
+      { x: xs, y: hist.map((h) => h.bess_soc_kwh), name: "SoC (kWh)", type: "scatter", mode: "lines", yaxis: "y2", line: { color: "#0D9488", width: 2, dash: "dot" } },
+    ],
+    {
+      margin: { t: 20, r: 52, b: 32, l: 48 },
+      yaxis: { title: "Công suất (kW)", gridcolor: "#E2E8F0" },
+      yaxis2: { title: "SoC (kWh)", overlaying: "y", side: "right", range: [0, 84] },
+      legend: { orientation: "h", y: 1.15, x: 0 },
+      paper_bgcolor: "#FFFFFF",
+      plot_bgcolor: "#FFFFFF",
+      font: { family: "Plus Jakarta Sans, sans-serif", size: 11.5 },
+    },
+    { responsive: true, displayModeBar: false }
+  );
+}
+
+function connectLiveSSE() {
+  if (STATE.liveSource) return;
+  const src = new EventSource("/api/live/stream");
+  src.onmessage = (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      renderLiveTopologyPacket(data);
+    } catch (_) {}
+  };
+  STATE.liveSource = src;
+}
+
+async function sendSimulatedEdgePacket() {
+  const injectStale = document.getElementById("chk-live-stale").checked;
+  await fetchJson("/api/live/simulate-step", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      day: STATE.currentDay,
+      minute: STATE.edgeSimMinute,
+      inject_stale: injectStale,
+    }),
+  });
+  STATE.edgeSimMinute = (STATE.edgeSimMinute + 15) % 1440;
+}
+
+function setTopoMode(mode) {
+  STATE.topoMode = mode;
+  document.getElementById("mode-replay-btn").classList.toggle("active", mode === "replay");
+  document.getElementById("mode-live-btn").classList.toggle("active", mode === "live");
+  document.getElementById("replay-controls").classList.toggle("hidden", mode !== "replay");
+  document.getElementById("replay-scrubber").classList.toggle("hidden", mode !== "replay");
+  document.getElementById("live-controls").classList.toggle("hidden", mode !== "live");
+  document.getElementById("live-stream-panel").classList.toggle("hidden", mode !== "live");
+
+  if (mode === "live") {
+    if (STATE.playTimer) {
+      clearInterval(STATE.playTimer);
+      STATE.playTimer = null;
+      document.getElementById("btn-play-topo").textContent = "Phát 24h";
+    }
+    connectLiveSSE();
+    fetchJson("/api/live/latest").then(renderLiveTopologyPacket);
+  } else {
+    if (STATE.edgeSimTimer) {
+      clearInterval(STATE.edgeSimTimer);
+      STATE.edgeSimTimer = null;
+      document.getElementById("btn-edge-stream").textContent = "Bật Edge giả lập (3s/gói)";
+    }
+    const syncEl = document.getElementById("kpi-sync");
+    syncEl.textContent = "SYNCED";
+    syncEl.className = "kpi-val emerald";
+    updateTopologyView();
+    runSupervise("preview");
+  }
 }
 
 function pvUsedOrAvail(u, a) {
@@ -532,6 +687,27 @@ function bindEvents() {
 
   // Health tab
   document.getElementById("btn-run-rtt").addEventListener("click", runRttBenchmark);
+
+  // Live Stream mode controls
+  document.getElementById("mode-replay-btn").addEventListener("click", () => setTopoMode("replay"));
+  document.getElementById("mode-live-btn").addEventListener("click", () => setTopoMode("live"));
+  document.getElementById("btn-edge-step").addEventListener("click", sendSimulatedEdgePacket);
+  document.getElementById("btn-edge-stream").addEventListener("click", () => {
+    const btn = document.getElementById("btn-edge-stream");
+    if (STATE.edgeSimTimer) {
+      clearInterval(STATE.edgeSimTimer);
+      STATE.edgeSimTimer = null;
+      btn.textContent = "Bật Edge giả lập (3s/gói)";
+      return;
+    }
+    btn.textContent = "Tạm dừng Edge";
+    sendSimulatedEdgePacket();
+    STATE.edgeSimTimer = setInterval(sendSimulatedEdgePacket, 3000);
+  });
+  document.getElementById("btn-edge-clear").addEventListener("click", async () => {
+    await fetchJson("/api/live/clear", { method: "POST" });
+    fetchJson("/api/live/latest").then(renderLiveTopologyPacket);
+  });
   document.getElementById("an-aoi").addEventListener("input", (e) => {
     document.getElementById("an-aoi-val").textContent = `${e.target.value} s`;
     runAnomalyCheck();
@@ -546,6 +722,9 @@ function bindEvents() {
 async function init() {
   populateDaySelectors();
   bindEvents();
+  const origin = window.location.origin;
+  const cliEl = document.getElementById("edge-cli-example");
+  if (cliEl) cliEl.textContent = `python edge_simulator.py --url ${origin} --interval 5`;
   const [cfg, ov] = await Promise.all([fetchJson("/api/config"), fetchJson("/api/overview")]);
   STATE.config = cfg;
   STATE.overview = ov;

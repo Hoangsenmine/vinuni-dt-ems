@@ -127,3 +127,33 @@ def test_flask_api_endpoints():
         r_wi = client.post("/api/simulate/whatif", json={"day": 7, "demand_charge_vnd": 60000, "degradation_vnd": 500})
         assert r_wi.status_code == 200
         assert "delta" in r_wi.get_json()
+
+        # Live telemetry ingestion, SQLite buffer, dynamic AoI, and clear
+        r_clr = client.post("/api/live/clear")
+        assert r_clr.status_code == 200
+        r_ing = client.post("/api/telemetry/ingest", json={
+            "pv_kw": 32.5,
+            "ev_chargers_kw": [8.0, 6.0, 0.0, 22.0],
+            "bess_soc_kwh": 48.0,
+            "bess_kw": -10.0,
+            "grid_kw": 13.5,
+            "soc_raw_kwh": 12.0,
+            "aoi_sec": 2.0,
+            "source": "pytest-edge",
+        })
+        assert r_ing.status_code == 200
+        pkt = r_ing.get_json()["packet"]
+        assert pkt["anomaly"]["status"] == "critical"
+        assert "solve_ms" in pkt["mpc"]
+
+        r_lat = client.get("/api/live/latest")
+        assert r_lat.status_code == 200
+        lat = r_lat.get_json()
+        assert lat["mode"] == "LIVE_STREAM"
+        assert lat["packet_count"] >= 1
+
+        r_sim = client.post("/api/live/simulate-step", json={"day": 7, "minute": 720, "inject_stale": False})
+        assert r_sim.status_code == 200
+        assert r_sim.get_json()["accepted"] is True
+
+        client.post("/api/live/clear")

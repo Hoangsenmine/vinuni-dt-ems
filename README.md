@@ -26,7 +26,15 @@ Recompute 31-day cache (optional; `cache/month_results.json` is included):
 python precompute_cache.py
 ```
 
-## Deploy Private GitHub Repo to Render.com
+## Real-Time Edge Telemetry Ingestion
+Push live measurements from the VinUni Edge Gateway (or any simulator) to the cloud backend:
+```bash
+python edge_simulator.py --url https://vinuni-dt-ems.onrender.com --interval 5
+```
+- `POST /api/telemetry/ingest` (optional `X-API-Key` header if `VINUNI_INGEST_KEY` env var is set)
+- `GET /api/live/latest` & `GET /api/live/stream` (Server-Sent Events)
+
+## Deploy Private/Public GitHub Repo to Render.com
 1. Push this directory to a **Private** GitHub repository (`main` branch).
 2. On [Render.com](https://render.com), click **New + -> Blueprint** (or **Web Service**), connect the private GitHub repo, and Render will automatically read `render.yaml` (`gunicorn app:app`).
 3. Once deployed, share the generated `https://vinuni-dt-ems.onrender.com` URL (note: Free tier sleeps after 15 min of inactivity and takes ~30–50 s on cold start).
