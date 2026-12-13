@@ -128,29 +128,59 @@ def test_flask_api_endpoints():
         assert r_wi.status_code == 200
         assert "delta" in r_wi.get_json()
 
-        # Live telemetry ingestion, SQLite buffer, dynamic AoI, and clear
+        # Live telemetry ingestion with ISO-8601 UTC+7 timestamps, time sync, DA replan & energy integration
         r_clr = client.post("/api/live/clear")
         assert r_clr.status_code == 200
-        r_ing = client.post("/api/telemetry/ingest", json={
+
+        import datetime as dt
+        tz7 = dt.timezone(dt.timedelta(hours=7))
+        t1 = (dt.datetime.now(tz7) - dt.timedelta(seconds=65)).replace(microsecond=0)
+        t2 = dt.datetime.now(tz7).replace(microsecond=0)
+
+        r_ing1 = client.post("/api/telemetry/ingest", json={
+            "timestamp": t1.isoformat(),
             "pv_kw": 32.5,
             "ev_chargers_kw": [8.0, 6.0, 0.0, 22.0],
             "bess_soc_kwh": 48.0,
             "bess_kw": -10.0,
             "grid_kw": 13.5,
             "soc_raw_kwh": 12.0,
-            "aoi_sec": 2.0,
             "source": "pytest-edge",
         })
-        assert r_ing.status_code == 200
-        pkt = r_ing.get_json()["packet"]
-        assert pkt["anomaly"]["status"] == "critical"
-        assert "solve_ms" in pkt["mpc"]
+        assert r_ing1.status_code == 200
+        pkt1 = r_ing1.get_json()["packet"]
+        assert pkt1["aoi_sec_at_ingest"] >= 60.0
+        assert pkt1["anomaly"]["status"] == "critical"
+        assert pkt1["da_solve_ms"] > 0.0
+        assert "solve_ms" in pkt1["mpc"]
+
+        # Second fresh packet 65s later integrates energy & updates DT state
+        r_ing2 = client.post("/api/telemetry/ingest", json={
+            "timestamp": t2.isoformat(),
+            "pv_kw": 35.0,
+            "ev_chargers_kw": [8.0, 6.0, 0.0, 22.0],
+            "bess_soc_kwh": 48.2,
+            "bess_kw": -10.0,
+            "grid_kw": 11.0,
+            "soc_raw_kwh": 48.2,
+            "source": "pytest-edge",
+        })
+        assert r_ing2.status_code == 200
+        pkt2 = r_ing2.get_json()["packet"]
+        assert pkt2["dt_step_sec"] > 0.0
+        assert pkt2["totals"]["ev_kwh"] > 0.0
+        assert pkt2["anomaly"]["status"] == "healthy"
+
+        r_rep = client.post("/api/live/replan-da", json={"k_prev": 0.8})
+        assert r_rep.status_code == 200
+        assert r_rep.get_json()["replanned"] is True
 
         r_lat = client.get("/api/live/latest")
         assert r_lat.status_code == 200
         lat = r_lat.get_json()
         assert lat["mode"] == "LIVE_STREAM"
-        assert lat["packet_count"] >= 1
+        assert lat["packet_count"] >= 2
+        assert lat["da_plan"] is not None
 
         r_sim = client.post("/api/live/simulate-step", json={"day": 7, "minute": 720, "inject_stale": False})
         assert r_sim.status_code == 200

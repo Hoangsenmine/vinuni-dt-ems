@@ -131,7 +131,19 @@ function renderLiveTopologyPacket(liveState) {
   const p = liveState.latest;
   const aoi = liveState.aoi_live_sec ?? 0;
   const isStale = p.anomaly && p.anomaly.status !== "healthy";
-  badge.textContent = `${p.hhmmss} · AoI ${fmtNum(aoi, 1)}s · ${liveState.packet_count} gói (${p.source})`;
+  badge.textContent = `${p.source_local || p.hhmmss} (UTC+7) · AoI ${fmtNum(aoi, 1)}s · ${liveState.packet_count} gói`;
+
+  const touMap = { offpeak: "Thấp điểm", normal: "Bình thường", peak: "Cao điểm" };
+  const clockEl = document.getElementById("live-sync-clock");
+  if (clockEl) {
+    clockEl.textContent =
+      `Giờ dữ liệu (UTC+7): ${p.source_local || p.hhmmss} | Server: ${liveState.server_local || "--"} | TOU: ${touMap[p.tou_period] || "--"} (${fmtNum(p.tou_price_vnd || 2755, 0)} đ)`;
+  }
+  const econEl = document.getElementById("live-econ-summary");
+  if (econEl && p.totals) {
+    econEl.textContent =
+      `Tích lũy phiên: EV ${fmtNum(p.totals.ev_kwh, 2)} kWh · Tiền điện ${fmtNum(p.totals.grid_cost_vnd, 0)} đ · Lợi nhuận ${fmtNum(p.totals.margin_vnd, 0)} đ · DA MILP: ${fmtNum(p.da_solve_ms || 0, 1)} ms`;
+  }
 
   document.getElementById("kpi-pv").textContent = `${fmtNum(p.pv_kw, 1)} kW`;
   document.getElementById("kpi-pv-sub").textContent = `Live Edge · AC limit: 50 kW`;
@@ -192,7 +204,8 @@ function renderLiveTopologyPacket(liveState) {
       { x: xs, y: hist.map((h) => h.pv_kw), name: "PV (kW)", type: "scatter", mode: "lines+markers", line: { color: "#D97706", width: 2 } },
       { x: xs, y: hist.map((h) => h.ev_kw), name: "Tải EV (kW)", type: "scatter", mode: "lines+markers", line: { color: "#10B981", width: 2 } },
       { x: xs, y: hist.map((h) => h.grid_kw), name: "Mua lưới (kW)", type: "scatter", mode: "lines+markers", line: { color: "#2563EB", width: 2 } },
-      { x: xs, y: hist.map((h) => h.bess_soc_kwh), name: "SoC (kWh)", type: "scatter", mode: "lines", yaxis: "y2", line: { color: "#0D9488", width: 2, dash: "dot" } },
+      { x: xs, y: hist.map((h) => h.bess_soc_kwh), name: "SoC DT (kWh)", type: "scatter", mode: "lines", yaxis: "y2", line: { color: "#0D9488", width: 2.2 } },
+      { x: xs, y: hist.map((h) => h.e_ref_kwh), name: "DA E_ref (kWh)", type: "scatter", mode: "lines", yaxis: "y2", line: { color: "#1E3A8A", width: 1.8, dash: "dash" } },
     ],
     {
       margin: { t: 20, r: 52, b: 32, l: 48 },
@@ -692,6 +705,14 @@ function bindEvents() {
   document.getElementById("mode-replay-btn").addEventListener("click", () => setTopoMode("replay"));
   document.getElementById("mode-live-btn").addEventListener("click", () => setTopoMode("live"));
   document.getElementById("btn-edge-step").addEventListener("click", sendSimulatedEdgePacket);
+  document.getElementById("btn-replan-da").addEventListener("click", async () => {
+    await fetchJson("/api/live/replan-da", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ k_prev: 0.75 }),
+    });
+    fetchJson("/api/live/latest").then(renderLiveTopologyPacket);
+  });
   document.getElementById("btn-edge-stream").addEventListener("click", () => {
     const btn = document.getElementById("btn-edge-stream");
     if (STATE.edgeSimTimer) {

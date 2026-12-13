@@ -1,8 +1,8 @@
 """Flask backend server for the VinUni PV-BESS EVCS Digital Twin Web App.
 
 Supports both 31-day calibrated closed-loop replay and real-time Edge Gateway
-telemetry ingestion (`POST /api/telemetry/ingest`) with SQLite ring-buffer
-persistence and Server-Sent Events (`GET /api/live/stream`).
+telemetry ingestion (`POST /api/telemetry/ingest`) with UTC+7 time sync, live
+Day-Ahead MILP + 1-min MPC computation, SQLite persistence, and SSE streaming.
 """
 
 from __future__ import annotations
@@ -10,11 +10,10 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
-import sqlite3
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import numpy as np
 from flask import Flask, Response, jsonify, request, send_from_directory, stream_with_context
@@ -33,6 +32,7 @@ try:
         forecast_ev_day_ahead,
         forecast_pv_day_ahead,
     )
+    from vinuni_dt_web.live_engine import LiveDTEngine, TZ_VN
     from vinuni_dt_web.telemetry_sim import (
         analyze_telemetry_anomalies,
         clearsky_profile_15m,
@@ -46,6 +46,7 @@ except ImportError:
         forecast_ev_day_ahead,
         forecast_pv_day_ahead,
     )
+    from live_engine import LiveDTEngine, TZ_VN
     from telemetry_sim import (
         analyze_telemetry_anomalies,
         clearsky_profile_15m,
@@ -56,41 +57,12 @@ app = Flask(__name__, static_folder=os.path.join(_HERE, "static"), static_url_pa
 
 _CACHE_PATH = os.path.join(_HERE, "cache", "month_results.json")
 _LIVE_DB_PATH = os.environ.get("VINUNI_LIVE_DB", os.path.join(_HERE, "cache", "live_telemetry.db"))
-_MAX_LIVE_ROWS = 240
 
 _CACHE_LOCK = threading.Lock()
-_LIVE_LOCK = threading.Lock()
-_LIVE_COND = threading.Condition(_LIVE_LOCK)
-_LIVE_SEQ = 0
 _MONTH_CACHE: Dict[str, Any] = {}
 _TELEMETRY_CACHE: Dict[str, Any] = {}
 _SUPERVISORY_LOG: List[Dict[str, Any]] = []
-
-
-def _ensure_live_db() -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(_LIVE_DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(_LIVE_DB_PATH, check_same_thread=False)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS live_packets (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            received_epoch REAL NOT NULL,
-            payload_json TEXT NOT NULL
-        )
-        """
-    )
-    conn.commit()
-    return conn
-
-
-_LIVE_DB_CONN: Optional[sqlite3.Connection] = None
-
-
-def _get_live_db() -> sqlite3.Connection:
-    global _LIVE_DB_CONN
-    if _LIVE_DB_CONN is None:
-        _LIVE_DB_CONN = _ensure_live_db()
-    return _LIVE_DB_CONN
+_LIVE_ENGINE = LiveDTEngine(_LIVE_DB_PATH, CFG)
 
 
 def _get_telemetry() -> Dict[str, Any]:
@@ -110,167 +82,6 @@ def _get_month_cache() -> Dict[str, Any]:
             with open(_CACHE_PATH, "r", encoding="utf-8") as f:
                 _MONTH_CACHE.update(json.load(f))
         return _MONTH_CACHE
-
-
-def _ingest_live_packet(raw: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate, analyze, solve real-time MPC setpoints, and store a live telemetry packet."""
-    global _LIVE_SEQ
-    now_epoch = time.time()
-    now_local = dt.datetime.now(dt.timezone(dt.timedelta(hours=7)))
-    minute_of_day = int(raw.get("minute_of_day", now_local.hour * 60 + now_local.minute)) % 1440
-
-    pv_kw = float(np.clip(float(raw.get("pv_kw", 0.0)), 0.0, CFG.pv_ac_limit_kw))
-
-    # Per-charger array [AC-01, AC-02, AC-03, DC-01]
-    if "ev_chargers_kw" in raw and isinstance(raw["ev_chargers_kw"], list) and len(raw["ev_chargers_kw"]) == 4:
-        ev_arr = np.array([
-            min(chg.max_kw, max(0.0, float(raw["ev_chargers_kw"][i])))
-            for i, chg in enumerate(CFG.chargers)
-        ], dtype=float)
-    else:
-        ev_total = max(0.0, float(raw.get("ev_kw", 0.0)))
-        ev_arr = np.array([
-            min(11.0, ev_total * 0.20),
-            min(11.0, ev_total * 0.20),
-            min(11.0, ev_total * 0.18),
-            min(30.0, ev_total * 0.42),
-        ], dtype=float)
-
-    ev_total_kw = float(ev_arr.sum())
-    bess_soc_kwh = float(np.clip(float(raw.get("bess_soc_kwh", CFG.e_init_kwh)), 0.0, CFG.bess_capacity_kwh))
-    bess_kw = float(np.clip(float(raw.get("bess_kw", 0.0)), -CFG.bess_pack_nameplate_kw, CFG.bess_pack_nameplate_kw))
-    grid_kw = float(np.clip(float(raw.get("grid_kw", max(0.0, ev_total_kw - pv_kw - bess_kw))), 0.0, CFG.grid_limit_kw))
-    soc_raw_kwh = float(np.clip(float(raw.get("soc_raw_kwh", bess_soc_kwh)), 0.0, CFG.bess_capacity_kwh))
-    aoi_in = raw.get("aoi_sec", 2.0)
-    aoi_sec = max(0.0, float(aoi_in))
-
-    # Estimate target reference E_ref from cached Proposed Day 7 curve at current minute_of_day
-    cache = _get_month_cache()
-    step15 = min(95, minute_of_day // 15)
-    e_ref_target = float(cache["daily_logs"]["Proposed"][6]["series_15m"]["e_ref_kwh"][step15])
-
-    mpc_out = solve_realtime_mpc_step(
-        minute_of_day=minute_of_day,
-        pv_now_kw=pv_kw,
-        ev_chargers_now_kw=ev_arr,
-        block_energies_kwh=(bess_soc_kwh / 2.0, bess_soc_kwh / 2.0),
-        e_ref_target_kwh=e_ref_target,
-        cfg=CFG,
-    )
-    rec_bess_kw = float(mpc_out["p_dch_blocks_kw"].sum() - mpc_out["p_ch_blocks_kw"].sum())
-
-    anomaly = analyze_telemetry_anomalies(
-        {
-            "pv_kw": pv_kw,
-            "ev_kw": ev_total_kw,
-            "grid_kw": grid_kw,
-            "soc_dt_kwh": bess_soc_kwh,
-            "soc_raw_kwh": soc_raw_kwh,
-            "aoi_sec": aoi_sec,
-        },
-        CFG,
-    )
-
-    packet = {
-        "timestamp_utc": dt.datetime.fromtimestamp(now_epoch, tz=dt.timezone.utc).isoformat(),
-        "hhmmss": str(raw.get("hhmmss", now_local.strftime("%H:%M:%S"))),
-        "minute_of_day": minute_of_day,
-        "source": str(raw.get("source", "edge-gateway")),
-        "pv_kw": round(pv_kw, 2),
-        "ev_kw": round(ev_total_kw, 2),
-        "ev_chargers_kw": [round(float(v), 2) for v in ev_arr],
-        "bess_soc_kwh": round(bess_soc_kwh, 2),
-        "bess_soc_pct": round(100.0 * bess_soc_kwh / CFG.bess_capacity_kwh, 1),
-        "bess_kw": round(bess_kw, 2),
-        "grid_kw": round(grid_kw, 2),
-        "soc_raw_kwh": round(soc_raw_kwh, 2),
-        "e_ref_kwh": round(e_ref_target, 2),
-        "aoi_sec_at_ingest": round(aoi_sec, 2),
-        "mpc": {
-            "recommended_bess_kw": round(rec_bess_kw, 2),
-            "recommended_grid_kw": round(float(mpc_out["p_g_kw"]), 2),
-            "pv_inverter_limit_kw": round(float(mpc_out["pv_lim_kw"]), 2),
-            "solve_ms": round(float(mpc_out["solve_ms"]), 2),
-        },
-        "anomaly": anomaly,
-    }
-
-    with _LIVE_COND:
-        conn = _get_live_db()
-        conn.execute(
-            "INSERT INTO live_packets (received_epoch, payload_json) VALUES (?, ?)",
-            (now_epoch, json.dumps(packet, ensure_ascii=False)),
-        )
-        conn.execute(
-            "DELETE FROM live_packets WHERE id NOT IN (SELECT id FROM live_packets ORDER BY id DESC LIMIT ?)",
-            (_MAX_LIVE_ROWS,),
-        )
-        conn.commit()
-        _LIVE_SEQ += 1
-        _LIVE_COND.notify_all()
-
-    return packet
-
-
-def _read_live_state(limit: int = 60) -> Dict[str, Any]:
-    """Return latest ingested live packet, dynamic AoI, and recent history."""
-    now_epoch = time.time()
-    with _LIVE_LOCK:
-        conn = _get_live_db()
-        rows = conn.execute(
-            "SELECT id, received_epoch, payload_json FROM live_packets ORDER BY id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-
-    if not rows:
-        return {
-            "mode": "IDLE_WAITING",
-            "packet_count": 0,
-            "aoi_live_sec": None,
-            "latest": None,
-            "history": [],
-        }
-
-    latest_id, latest_epoch, latest_json = rows[0]
-    latest = json.loads(latest_json)
-    age_sec = max(0.0, now_epoch - float(latest_epoch))
-    aoi_total = round(float(latest.get("aoi_sec_at_ingest", 0.0)) + age_sec, 1)
-
-    # Re-evaluate AoI alert dynamically so UI detects stale connection in real time
-    dynamic_anomaly = analyze_telemetry_anomalies(
-        {
-            "pv_kw": latest["pv_kw"],
-            "ev_kw": latest["ev_kw"],
-            "grid_kw": latest["grid_kw"],
-            "soc_dt_kwh": latest["bess_soc_kwh"],
-            "soc_raw_kwh": latest["soc_raw_kwh"],
-            "aoi_sec": aoi_total,
-        },
-        CFG,
-    )
-    latest["anomaly"] = dynamic_anomaly
-
-    history = []
-    for _id, _ep, pj in reversed(rows):
-        p = json.loads(pj)
-        history.append({
-            "hhmmss": p["hhmmss"],
-            "pv_kw": p["pv_kw"],
-            "ev_kw": p["ev_kw"],
-            "grid_kw": p["grid_kw"],
-            "bess_kw": p["bess_kw"],
-            "bess_soc_kwh": p["bess_soc_kwh"],
-            "e_ref_kwh": p["e_ref_kwh"],
-        })
-
-    return {
-        "mode": "LIVE_STREAM" if age_sec <= 90.0 else "STALE_STREAM",
-        "packet_count": len(rows),
-        "latest_id": latest_id,
-        "aoi_live_sec": aoi_total,
-        "latest": latest,
-        "history": history,
-    }
 
 
 @app.route("/")
@@ -349,7 +160,7 @@ def api_day(day: int) -> Any:
 
 @app.route("/api/telemetry/ingest", methods=["POST"])
 def api_telemetry_ingest() -> Any:
-    """Ingest a real-time telemetry snapshot from VinUni Edge Gateway or simulator."""
+    """Ingest a timestamped real-time telemetry snapshot, sync UTC+7, and run DA+MPC."""
     expected_key = os.environ.get("VINUNI_INGEST_KEY", "").strip()
     if expected_key:
         provided = request.headers.get("X-API-Key", "").strip()
@@ -357,31 +168,47 @@ def api_telemetry_ingest() -> Any:
             return jsonify({"error": "Invalid or missing X-API-Key"}), 401
 
     raw = request.get_json(silent=True) or {}
-    packet = _ingest_live_packet(raw)
+    try:
+        packet = _LIVE_ENGINE.ingest_packet(raw)
+    except ValueError as exc:
+        return jsonify({"error": f"Invalid timestamp or numeric field: {exc}"}), 400
     return jsonify({"accepted": True, "packet": packet})
 
 
 @app.route("/api/live/latest", methods=["GET"])
 def api_live_latest() -> Any:
-    limit = int(np.clip(int(request.args.get("limit", 60)), 1, _MAX_LIVE_ROWS))
-    return jsonify(_read_live_state(limit=limit))
+    limit = int(np.clip(int(request.args.get("limit", 60)), 1, 240))
+    return jsonify(_LIVE_ENGINE.read_state(limit=limit))
+
+
+@app.route("/api/live/replan-da", methods=["POST"])
+def api_live_replan_da() -> Any:
+    data = request.get_json(silent=True) or {}
+    k_prev = float(np.clip(float(data.get("k_prev", 0.72)), 0.1, 1.0))
+    plan = _LIVE_ENGINE.replan_day_ahead(k_prev=k_prev)
+    return jsonify({
+        "replanned": True,
+        "date_str": plan["date_str"],
+        "init_soc_kwh": plan["init_soc_kwh"],
+        "da_solve_ms": plan["da_solve_ms"],
+        "k_prev": plan["k_prev"],
+    })
 
 
 @app.route("/api/live/stream", methods=["GET"])
 def api_live_stream() -> Any:
-    """Server-Sent Events stream pushing live telemetry & MPC state to connected browsers."""
+    """Server-Sent Events stream pushing synchronized live telemetry & MPC state."""
 
     @stream_with_context
     def event_generator():
         last_seq = -1
-        # Send immediate initial snapshot
-        yield f"data: {json.dumps(_read_live_state(limit=60), ensure_ascii=False)}\n\n"
+        yield f"data: {json.dumps(_LIVE_ENGINE.read_state(limit=60), ensure_ascii=False)}\n\n"
         while True:
-            with _LIVE_COND:
-                if _LIVE_SEQ == last_seq:
-                    _LIVE_COND.wait(timeout=4.0)
-                last_seq = _LIVE_SEQ
-            state = _read_live_state(limit=60)
+            with _LIVE_ENGINE.cond:
+                if _LIVE_ENGINE.seq == last_seq:
+                    _LIVE_ENGINE.cond.wait(timeout=3.0)
+                last_seq = _LIVE_ENGINE.seq
+            state = _LIVE_ENGINE.read_state(limit=60)
             yield f"data: {json.dumps(state, ensure_ascii=False)}\n\n"
 
     return Response(
@@ -393,7 +220,7 @@ def api_live_stream() -> Any:
 
 @app.route("/api/live/simulate-step", methods=["POST"])
 def api_live_simulate_step() -> Any:
-    """Generate and ingest one realistic live packet (for live demo / browser Edge feed)."""
+    """Generate and ingest one timestamped live packet using current UTC+7 clock."""
     data = request.get_json(silent=True) or {}
     day = int(np.clip(int(data.get("day", 7)), 1, CFG.sim_days))
     minute = int(np.clip(int(data.get("minute", 720)), 0, 1439))
@@ -411,7 +238,11 @@ def api_live_simulate_step() -> Any:
     bess_kw = float(series["bess_dch_kw"][step15] - series["bess_ch_kw"][step15])
     grid_kw = float(series["grid_kw"][step15])
 
-    packet = _ingest_live_packet({
+    now_vn = dt.datetime.now(TZ_VN)
+    src_dt = now_vn - dt.timedelta(seconds=42) if inject_stale else now_vn
+
+    packet = _LIVE_ENGINE.ingest_packet({
+        "timestamp": src_dt.isoformat(),
         "minute_of_day": minute,
         "hhmmss": f"{minute // 60:02d}:{minute % 60:02d}:00",
         "source": "vinuni-edge-sim",
@@ -421,20 +252,13 @@ def api_live_simulate_step() -> Any:
         "bess_kw": bess_kw,
         "grid_kw": grid_kw,
         "soc_raw_kwh": CFG.stale_telemetry_kwh if inject_stale else soc_dt,
-        "aoi_sec": 38.0 if inject_stale else 2.2,
     })
     return jsonify({"accepted": True, "packet": packet})
 
 
 @app.route("/api/live/clear", methods=["POST"])
 def api_live_clear() -> Any:
-    global _LIVE_SEQ
-    with _LIVE_COND:
-        conn = _get_live_db()
-        conn.execute("DELETE FROM live_packets")
-        conn.commit()
-        _LIVE_SEQ += 1
-        _LIVE_COND.notify_all()
+    _LIVE_ENGINE.clear()
     return jsonify({"cleared": True})
 
 

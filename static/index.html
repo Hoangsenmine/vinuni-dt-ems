@@ -82,6 +82,7 @@
             <div id="live-controls" class="control-group hidden">
               <button id="btn-edge-stream" class="btn primary" type="button">Bật Edge giả lập (3s/gói)</button>
               <button id="btn-edge-step" class="btn secondary" type="button">Gửi 1 gói ngay</button>
+              <button id="btn-replan-da" class="btn secondary" type="button">Lập lại lịch DA MILP</button>
               <label class="inline-check"><input id="chk-live-stale" type="checkbox" /> Bơm lỗi Stale (12 kWh)</label>
               <button id="btn-edge-clear" class="btn danger-outline" type="button">Xóa buffer</button>
               <span id="live-aoi-badge" class="mono time-badge">Chưa có gói Edge</span>
@@ -276,8 +277,12 @@
 
         <div id="live-stream-panel" class="panel chart-panel hidden">
           <div class="panel-header">
-            <h2>Chuỗi Telemetry Real-Time vừa nhận (Edge Gateway &rarr; Cloud SSE)</h2>
+            <h2>Chuỗi Telemetry Real-Time &amp; Tính toán Đồng bộ (UTC+7 · DA MILP + MPC)</h2>
             <span class="badge teal" id="live-stream-count">0 gói · SQLite Ring Buffer</span>
+          </div>
+          <div id="live-totals-bar" class="toolbar-row" style="border:none;border-bottom:1px solid var(--border-subtle);border-radius:0;padding:8px 14px;">
+            <span class="mono day-metrics-inline" id="live-sync-clock">Giờ dữ liệu: -- | Server UTC+7: -- | TOU: --</span>
+            <span class="mono day-metrics-inline" id="live-econ-summary">Tích lũy phiên: EV -- kWh · Tiền điện -- đ · Lợi nhuận -- đ · DA MILP: -- ms</span>
           </div>
           <div id="chart-live-stream" class="plot-box-sm"></div>
         </div>
@@ -538,13 +543,13 @@
 Content-Type: application/json
 
 {
+  "timestamp": "2026-12-13T17:15:00+07:00",
   "pv_kw": 36.4,
   "ev_chargers_kw": [8.2, 7.5, 0.0, 24.5],
   "bess_soc_kwh": 54.0,
   "bess_kw": -12.0,
   "grid_kw": 15.8,
-  "soc_raw_kwh": 54.0,
-  "aoi_sec": 1.8
+  "soc_raw_kwh": 54.0
 }</pre>
             </div>
             <div>
