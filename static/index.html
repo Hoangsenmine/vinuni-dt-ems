@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VinUni DT-EMS · Digital Twin Trạm sạc PV–BESS EVCS</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>
+  <link rel="stylesheet" href="/static/css/dt_studio.css?v=1" />
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- Top SCADA / Digital Twin Bar -->
+    <header class="top-bar">
+      <div class="brand-cluster">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#0D9488" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="16" rx="3" />
+            <path d="M7 9h10M7 15h6" />
+            <circle cx="17" cy="15" r="1.5" fill="#0D9488" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">VinUni DT-EMS <span class="brand-sub">PV–BESS EVCS Digital Twin</span></div>
+          <div class="brand-meta">20.99° N, 105.95° E (UTC+7) · 55.35 kWp PV · 80 kWh BESS · 3×11 kW AC + 1×30 kW DC</div>
+        </div>
+      </div>
+
+      <nav class="tab-nav" role="tablist" aria-label="Chức năng Digital Twin">
+        <button class="tab-btn active" data-tab="topology" role="tab" aria-selected="true">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="8.5" y="14" width="7" height="7" rx="1"/><path d="M6.5 10v2h11v-2M12 12v2"/></svg>
+          Giám sát Trạm
+        </button>
+        <button class="tab-btn" data-tab="dispatch" role="tab" aria-selected="false">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M7 14l4-4 4 3 5-6"/></svg>
+          Điều độ 2 Tầng
+        </button>
+        <button class="tab-btn" data-tab="monthly" role="tab" aria-selected="false">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16M6 16V10M12 16V6M18 16v-4"/></svg>
+          31 Ngày &amp; Ablation
+        </button>
+        <button class="tab-btn" data-tab="whatif" role="tab" aria-selected="false">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v3m0 12v3M3 12h3m12 0h3"/><circle cx="12" cy="12" r="4"/></svg>
+          What-If (HiGHS)
+        </button>
+        <button class="tab-btn" data-tab="health" role="tab" aria-selected="false">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+          Backend &amp; Telemetry
+        </button>
+      </nav>
+
+      <div class="status-cluster">
+        <span class="status-pill observe">
+          <span class="dot"></span>
+          OBSERVE-ONLY
+        </span>
+        <span class="status-pill solver">HiGHS MILP + MPC</span>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <!-- TAB 1: LIVE TOPOLOGY & SHADOW CONTROL -->
+      <section id="tab-topology" class="tab-pane active">
+        <div class="toolbar-row">
+          <div class="control-group">
+            <label for="topo-day-select">Ngày vận hành:</label>
+            <select id="topo-day-select"></select>
+            <div class="quick-days">
+              <button class="chip-btn" data-jump-day="2" title="Ngày mây nhiều (Low PV)">Ngày 2 (Ít nắng)</button>
+              <button class="chip-btn" data-jump-day="7" title="Ngày nắng mạnh (High PV)">Ngày 7 (Nắng cao)</button>
+              <button class="chip-btn" data-jump-day="23" title="Ngày mây nhiều (Low PV)">Ngày 23 (Ít nắng)</button>
+            </div>
+          </div>
+          <div class="control-group scrubber-group">
+            <button id="btn-play-topo" class="btn secondary">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+              Phát 24h
+            </button>
+            <input id="topo-time-slider" type="range" min="0" max="95" value="72" />
+            <span id="topo-time-label" class="mono time-badge">18:00 · Cao điểm (3.835 đ)</span>
+          </div>
+        </div>
+
+        <!-- KPI Strip -->
+        <div class="kpi-strip">
+          <div class="kpi-card">
+            <div class="kpi-label">Điện mặt trời (PV)</div>
+            <div class="kpi-val" id="kpi-pv">-- kW</div>
+            <div class="kpi-sub" id="kpi-pv-sub">Giới hạn AC: 50 kW</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Tổng tải sạc EV</div>
+            <div class="kpi-val" id="kpi-ev">-- kW</div>
+            <div class="kpi-sub" id="kpi-ev-sub">3×11 kW AC + 1×30 kW DC</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Công suất BESS</div>
+            <div class="kpi-val" id="kpi-bess">-- kW</div>
+            <div class="kpi-sub" id="kpi-bess-sub">SoC: -- kWh (--%)</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Mua điện lưới (PCC)</div>
+            <div class="kpi-val" id="kpi-grid">-- kW</div>
+            <div class="kpi-sub" id="kpi-grid-sub">Giới hạn: 173 kW · Zero export</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Trạng thái đồng bộ DT</div>
+            <div class="kpi-val emerald" id="kpi-sync">SYNCED</div>
+            <div class="kpi-sub" id="kpi-sync-sub">E_ref: -- kWh</div>
+          </div>
+        </div>
+
+        <!-- Topology Diagram + Supervised Shadow Control -->
+        <div class="split-grid topo-split">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Sơ đồ dòng công suất &amp; Tích hợp OT/Edge (VinUni Pilot)</h2>
+              <span class="badge neutral">IEC 61851 · ISO 15118 · OCPP · Modbus/OPC UA</span>
+            </div>
+            <div class="svg-wrap">
+              <svg id="vinuni-topology-svg" viewBox="0 0 860 400" xmlns="http://www.w3.org/2000/svg">
+                <defs>
+                  <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#0D9488"/>
+                  </marker>
+                  <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+                  </marker>
+                  <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#D97706"/>
+                  </marker>
+                </defs>
+
+                <!-- Zone Backgrounds -->
+                <rect x="14" y="14" width="540" height="372" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+                <text x="28" y="36" fill="#334155" font-size="11" font-weight="700">TRẠM VẬT LÝ (PHYSICAL CHARGING SITE)</text>
+
+                <rect x="572" y="14" width="274" height="372" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+                <text x="586" y="36" fill="#334155" font-size="11" font-weight="700">OT/EDGE &amp; DT BACKEND</text>
+
+                <!-- Utility Grid Node -->
+                <rect x="34" y="56" width="150" height="74" rx="8" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.8"/>
+                <text x="46" y="77" fill="#1E3A8A" font-size="11" font-weight="700">LƯỚI ĐIỆN (PCC)</text>
+                <text x="46" y="95" fill="#64748B" font-size="10">Max 173 kW · Import only</text>
+                <text id="svg-grid-kw" x="46" y="116" fill="#2563EB" font-size="14" font-weight="700" font-family="JetBrains Mono, monospace">0.0 kW</text>
+
+                <!-- AC Bus -->
+                <line x1="255" y1="62" x2="255" y2="335" stroke="#0F172A" stroke-width="4" stroke-linecap="round"/>
+                <text x="255" y="52" text-anchor="middle" fill="#475569" font-size="10" font-weight="700">BUS AC 400V</text>
+
+                <!-- Grid -> Bus -->
+                <path id="flow-grid" d="M 184 93 L 250 93" stroke="#2563EB" stroke-width="3" marker-end="url(#arrow-blue)"/>
+
+                <!-- PV Array Node -->
+                <rect x="34" y="156" width="150" height="84" rx="8" fill="#FFFFFF" stroke="#D97706" stroke-width="1.8"/>
+                <text x="46" y="177" fill="#92400E" font-size="11" font-weight="700">ĐIỆN MẶT TRỜI (PV)</text>
+                <text x="46" y="194" fill="#64748B" font-size="10">55.35 kWp / 50 kW AC</text>
+                <text id="svg-pv-kw" x="46" y="214" fill="#D97706" font-size="14" font-weight="700" font-family="JetBrains Mono, monospace">0.0 kW</text>
+                <text id="svg-pv-cur" x="46" y="230" fill="#64748B" font-size="9.5">Cắt giảm: 0.0 kW</text>
+                <path id="flow-pv" d="M 184 198 L 250 198" stroke="#D97706" stroke-width="3" marker-end="url(#arrow-amber)"/>
+
+                <!-- BESS Node -->
+                <rect x="34" y="266" width="150" height="98" rx="8" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.8"/>
+                <text x="46" y="287" fill="#0F766E" font-size="11" font-weight="700">BESS (2 × 40 kWh)</text>
+                <text id="svg-bess-kw" x="46" y="308" fill="#0D9488" font-size="13.5" font-weight="700" font-family="JetBrains Mono, monospace">0.0 kW</text>
+                <rect x="46" y="319" width="126" height="11" rx="4" fill="#E2E8F0"/>
+                <rect id="svg-soc-bar" x="46" y="319" width="63" height="11" rx="4" fill="#0D9488"/>
+                <text id="svg-soc-txt" x="46" y="348" fill="#334155" font-size="10" font-family="JetBrains Mono, monospace">SoC: 40.0 kWh (50%)</text>
+                <path id="flow-bess" d="M 184 315 L 250 315" stroke="#0D9488" stroke-width="3" marker-end="url(#arrow-teal)"/>
+
+                <!-- EV Chargers (right side of Bus) -->
+                <rect x="330" y="62" width="202" height="58" rx="7" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+                <text x="342" y="82" fill="#0F172A" font-size="11" font-weight="700">Trụ AC-01 (11 kW)</text>
+                <text x="342" y="98" fill="#64748B" font-size="9.5">OCPP · IEC 61851</text>
+                <text id="svg-ac1" x="520" y="95" text-anchor="end" fill="#0F172A" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">0.0 kW</text>
+                <path d="M 258 91 L 325 91" stroke="#334155" stroke-width="2" marker-end="url(#arrow-teal)"/>
+
+                <rect x="330" y="132" width="202" height="58" rx="7" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+                <text x="342" y="152" fill="#0F172A" font-size="11" font-weight="700">Trụ AC-02 (11 kW)</text>
+                <text x="342" y="168" fill="#64748B" font-size="9.5">OCPP · IEC 61851</text>
+                <text id="svg-ac2" x="520" y="165" text-anchor="end" fill="#0F172A" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">0.0 kW</text>
+                <path d="M 258 161 L 325 161" stroke="#334155" stroke-width="2" marker-end="url(#arrow-teal)"/>
+
+                <rect x="330" y="202" width="202" height="58" rx="7" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+                <text x="342" y="222" fill="#0F172A" font-size="11" font-weight="700">Trụ AC-03 (11 kW)</text>
+                <text x="342" y="238" fill="#64748B" font-size="9.5">OCPP · IEC 61851</text>
+                <text id="svg-ac3" x="520" y="235" text-anchor="end" fill="#0F172A" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">0.0 kW</text>
+                <path d="M 258 231 L 325 231" stroke="#334155" stroke-width="2" marker-end="url(#arrow-teal)"/>
+
+                <rect x="330" y="272" width="202" height="72" rx="7" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.8"/>
+                <text x="342" y="294" fill="#0F766E" font-size="11.5" font-weight="700">Trụ nhanh DC-01 (30 kW)</text>
+                <text x="342" y="311" fill="#64748B" font-size="9.5">ISO 15118 · OCPP 2.0.1</text>
+                <text id="svg-dc1" x="520" y="316" text-anchor="end" fill="#0D9488" font-size="14" font-weight="700" font-family="JetBrains Mono, monospace">0.0 kW</text>
+                <path d="M 258 308 L 325 308" stroke="#0D9488" stroke-width="2.5" marker-end="url(#arrow-teal)"/>
+
+                <!-- OT / Edge Gateway -->
+                <rect x="592" y="56" width="234" height="84" rx="8" fill="#FFFFFF" stroke="#475569" stroke-width="1.6"/>
+                <text x="606" y="78" fill="#0F172A" font-size="11" font-weight="700">OT PROTECTION &amp; EDGE</text>
+                <text x="606" y="96" fill="#475569" font-size="10">PLC / SCADA · Khóa liên động cứng</text>
+                <text x="606" y="112" fill="#0D9488" font-size="10" font-weight="600">State Cache: Đồng bộ 2 block</text>
+                <text x="606" y="128" fill="#64748B" font-size="9.5">Modbus TCP · CAN · OPC UA</text>
+
+                <!-- Telemetry arrow -->
+                <path d="M 554 115 L 589 115" stroke="#2563EB" stroke-width="2" marker-end="url(#arrow-blue)"/>
+                <text x="556" y="106" fill="#2563EB" font-size="8.5" font-weight="700">Telemetry</text>
+
+                <!-- DT Services -->
+                <rect x="592" y="164" width="234" height="98" rx="8" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.8"/>
+                <text x="606" y="186" fill="#0F766E" font-size="11" font-weight="700">DT PREDICTIVE &amp; EMS</text>
+                <text x="606" y="204" fill="#334155" font-size="10">• Layer 1: DA MILP (24h / 15p)</text>
+                <text x="606" y="220" fill="#334155" font-size="10">• Layer 2: MPC (10p / 1p)</text>
+                <text x="606" y="236" fill="#334155" font-size="10">• Anomaly &amp; AoI Guard</text>
+                <text x="606" y="252" fill="#64748B" font-size="9.5">MQTT / REST · Soft E_ref</text>
+
+                <path d="M 709 140 L 709 160" stroke="#0D9488" stroke-width="2" marker-end="url(#arrow-teal)"/>
+
+                <!-- Supervised Actuation Box -->
+                <rect x="592" y="284" width="234" height="80" rx="8" fill="#FFFBEB" stroke="#D97706" stroke-width="1.5" stroke-dasharray="5 3"/>
+                <text x="606" y="306" fill="#92400E" font-size="11" font-weight="700">SHADOW SETPOINTS (FUTURE)</text>
+                <text x="606" y="324" fill="#78350F" font-size="10">Chế độ hiện tại: OBSERVE-ONLY</text>
+                <text id="svg-pv-lim" x="606" y="342" fill="#78350F" font-size="10" font-family="JetBrains Mono, monospace">P_lim PV: 50.0 kW</text>
+                <path d="M 709 262 L 709 280" stroke="#D97706" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arrow-amber)"/>
+              </svg>
+            </div>
+          </div>
+
+          <!-- Supervised Actuation / Shadow Control Card -->
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Khuyến nghị Setpoint (Shadow Mode)</h2>
+              <span class="badge amber">Quan sát / Có phê duyệt</span>
+            </div>
+            <div class="panel-body">
+              <p class="muted-note">
+                Bộ giải <strong>MPC 1 phút (HiGHS)</strong> tính setpoint tức thời cho bước tiếp theo và kiểm tra khóa liên động OT trước khi ghi nhật ký phê duyệt.
+              </p>
+              <div class="setpoint-grid">
+                <div class="sp-row"><span>BESS Setpoint (+xả / -sạc)</span><strong class="mono" id="sp-bess">-- kW</strong></div>
+                <div class="sp-row"><span>Mua lưới dự kiến (PCC)</span><strong class="mono" id="sp-grid">-- kW</strong></div>
+                <div class="sp-row"><span>Giới hạn Inverter PV (P_lim)</span><strong class="mono" id="sp-pvlim">-- kW</strong></div>
+                <div class="sp-row"><span>Thời gian giải MPC bước này</span><strong class="mono" id="sp-ms">-- ms</strong></div>
+              </div>
+              <div class="interlock-box" id="interlock-box">
+                <div class="il-item ok">SoC trong dải an toàn (20%–100%)</div>
+                <div class="il-item ok">Công suất lưới &le; 173 kW &amp; Zero Export</div>
+                <div class="il-item ok">OT Local Interlocks giữ quyền ưu tiên</div>
+              </div>
+              <div class="btn-row">
+                <button id="btn-sp-refresh" class="btn secondary">Tính lại MPC</button>
+                <button id="btn-sp-approve" class="btn primary">Phê duyệt (Shadow)</button>
+                <button id="btn-sp-reject" class="btn danger-outline">Từ chối</button>
+              </div>
+              <div class="log-title">Nhật ký phê duyệt gần nhất</div>
+              <div id="supervise-log" class="log-list">
+                <div class="empty-msg">Chưa có lệnh phê duyệt nào trong phiên này. Nhấn "Phê duyệt (Shadow)" để kiểm thử luồng giám sát.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: TWO-TIMESCALE DISPATCH (DA MILP + 1-MIN MPC) -->
+      <section id="tab-dispatch" class="tab-pane">
+        <div class="toolbar-row">
+          <div class="control-group">
+            <label for="disp-day-select">Ngày mô phỏng:</label>
+            <select id="disp-day-select"></select>
+            <label for="disp-strat-select">Chiến lược:</label>
+            <select id="disp-strat-select">
+              <option value="Proposed">Proposed DT-EMS (DA MILP + 1-min MPC)</option>
+              <option value="No opt.">No optimization (Phản ứng)</option>
+              <option value="Proposed_Stale">Proposed (Stale State 12 kWh)</option>
+              <option value="DA-only">DA-only (Lập lịch hở vòng)</option>
+              <option value="MPC-only">MPC-only (Không có DA)</option>
+              <option value="Oracle">Oracle (Thông tin hoàn hảo)</option>
+            </select>
+          </div>
+          <div class="day-metrics-inline mono" id="disp-day-kpis">
+            Lợi nhuận ngày: -- | Tiền điện: -- | Đỉnh lưới: -- | BESS qua pin: --
+          </div>
+        </div>
+
+        <div class="stack-charts">
+          <div class="panel chart-panel">
+            <div class="panel-header">
+              <h2>Cân bằng công suất theo khung giờ TOU (kW · trung bình 15 phút)</h2>
+              <span class="badge neutral">Nền: Thấp điểm (1.653) · Bình thường (2.755) · Cao điểm (3.835 đ/kWh)</span>
+            </div>
+            <div id="chart-power-balance" class="plot-box"></div>
+          </div>
+          <div class="panel chart-panel">
+            <div class="panel-header">
+              <h2>Quỹ đạo năng lượng BESS thực tế vs. Tham chiếu mềm Day-Ahead (E_ref)</h2>
+              <span class="badge teal">SoC tối thiểu 20% (16 kWh) · Bàn giao mục tiêu 40 kWh</span>
+            </div>
+            <div id="chart-soc-track" class="plot-box-sm"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: 31-DAY PERFORMANCE & ABLATION -->
+      <section id="tab-monthly" class="tab-pane">
+        <div class="kpi-strip">
+          <div class="kpi-card">
+            <div class="kpi-label">Tăng lợi nhuận hiệu chỉnh</div>
+            <div class="kpi-val emerald" id="m-margin-pct">--%</div>
+            <div class="kpi-sub" id="m-margin-abs">Proposed vs. No opt.</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Giảm mua điện giờ cao điểm</div>
+            <div class="kpi-val emerald" id="m-peak-cut">--%</div>
+            <div class="kpi-sub" id="m-peak-kwh">17:45 – 22:45</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Số ngày thắng điều độ phản ứng</div>
+            <div class="kpi-val" id="m-win-days">-- / 31</div>
+            <div class="kpi-sub" id="m-oracle-cap">Hấp thụ --% mức Oracle</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Giảm luân chuyển pin nhờ Sync DT</div>
+            <div class="kpi-val emerald" id="m-sync-save">--%</div>
+            <div class="kpi-sub" id="m-sync-sub">Synced vs. Stale 12 kWh</div>
+          </div>
+        </div>
+
+        <div class="split-grid monthly-split">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Bảng tổng hợp 31 ngày &amp; Kiểm chứng cắt lớp (HiGHS Live Cache)</h2>
+              <span class="badge neutral">Sản lượng sạc EV: 22.789,2 kWh</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="monthly-table">
+                <thead>
+                  <tr>
+                    <th>Chỉ số (31 ngày)</th>
+                    <th class="num">No opt.</th>
+                    <th class="num">DA-only</th>
+                    <th class="num">MPC-only</th>
+                    <th class="num highlight">Proposed</th>
+                    <th class="num">Stale (12 kWh)</th>
+                    <th class="num">Oracle</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel chart-panel">
+            <div class="panel-header">
+              <h2>Điện năng mua lưới theo 3 khung giờ TOU (kWh)</h2>
+              <span class="badge neutral">Tariff Arbitrage</span>
+            </div>
+            <div id="chart-tariff-bar" class="plot-box"></div>
+          </div>
+        </div>
+
+        <div class="panel chart-panel">
+          <div class="panel-header">
+            <h2>So sánh lợi nhuận ngày &amp; Diễn biến luân chuyển BESS suốt 31 ngày (01–31/08/2026)</h2>
+            <span class="badge neutral">Đo từ mô phỏng vòng kín 1 phút</span>
+          </div>
+          <div id="chart-month-strip" class="plot-box-sm"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: LIVE WHAT-IF & TRADE-OFFS (HIGHS) -->
+      <section id="tab-whatif" class="tab-pane">
+        <div class="split-grid whatif-split">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Tham số Kịch bản What-If (Giải trực tiếp bằng HiGHS)</h2>
+              <span class="badge teal">Mở rộng từ hạn chế bài báo</span>
+            </div>
+            <div class="panel-body form-stack">
+              <div class="field">
+                <label for="wi-day">Chọn ngày kiểm thử (1–31)</label>
+                <select id="wi-day"></select>
+              </div>
+              <div class="field">
+                <div class="field-head"><label for="wi-demand">Phí công suất đỉnh (Demand charge)</label><span class="mono" id="wi-demand-val">0 VNĐ/kW/tháng</span></div>
+                <input id="wi-demand" type="range" min="0" max="150000" step="5000" value="0" />
+                <div class="field-hint">Ngưỡng hòa vốn bài báo: ~58.000 đ/kW (đỉnh 1p) · ~115.000 đ/kW (TB 15p)</div>
+              </div>
+              <div class="field">
+                <div class="field-head"><label for="wi-deg">Chi phí lão hóa pin (Degradation)</label><span class="mono" id="wi-deg-val">0 VNĐ/kWh</span></div>
+                <input id="wi-deg" type="range" min="0" max="2000" step="50" value="0" />
+                <div class="field-hint">Ngưỡng hòa vốn bài báo: ~1.050 đ/kWh (giảm còn ~610 đ/kWh nếu stale state)</div>
+              </div>
+              <div class="field">
+                <div class="field-head"><label for="wi-cloud">Hệ số bức xạ PV (Cloud scale)</label><span class="mono" id="wi-cloud-val">1.00×</span></div>
+                <input id="wi-cloud" type="range" min="0.3" max="1.4" step="0.05" value="1.0" />
+              </div>
+              <div class="field">
+                <div class="field-head"><label for="wi-ev">Hệ số nhu cầu sạc EV</label><span class="mono" id="wi-ev-val">1.00×</span></div>
+                <input id="wi-ev" type="range" min="0.5" max="1.5" step="0.05" value="1.0" />
+              </div>
+              <div class="field">
+                <div class="field-head"><label for="wi-soc">SoC thực tế lúc 00:00</label><span class="mono" id="wi-soc-val">40 kWh</span></div>
+                <input id="wi-soc" type="range" min="16" max="80" step="2" value="40" />
+              </div>
+              <div class="field check-field">
+                <label><input id="wi-stale" type="checkbox" /> Giả lập lỗi đồng bộ trạng thái (Planner đọc telemetry cũ 12 kWh)</label>
+              </div>
+              <button id="btn-run-whatif" class="btn primary full-w">
+                Chạy tối ưu trực tiếp (DA MILP + 1.440 bước MPC)
+              </button>
+              <div id="wi-status" class="muted-note"></div>
+            </div>
+          </div>
+
+          <div class="stack-charts">
+            <div class="kpi-strip four-col">
+              <div class="kpi-card">
+                <div class="kpi-label">Chênh lệch Lợi nhuận ròng</div>
+                <div class="kpi-val" id="wi-delta-margin">-- VNĐ</div>
+                <div class="kpi-sub" id="wi-net-sub">Proposed − Reactive (đã trừ đỉnh &amp; lão hóa)</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Giảm tiền mua điện</div>
+                <div class="kpi-val" id="wi-delta-cost">-- VNĐ</div>
+                <div class="kpi-sub">Chi phí lưới TOU</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Thay đổi đỉnh mua 1 phút</div>
+                <div class="kpi-val" id="wi-delta-peak">-- kW</div>
+                <div class="kpi-sub" id="wi-peak-sub">Reactive vs. Proposed</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Thời gian giải thực tế</div>
+                <div class="kpi-val mono" id="wi-solve-ms">-- ms</div>
+                <div class="kpi-sub" id="wi-mpc-sub">DA MILP + 1.440 MPC steps</div>
+              </div>
+            </div>
+
+            <div class="panel chart-panel">
+              <div class="panel-header">
+                <h2>Biểu đồ điều độ trực tiếp (Live HiGHS Output)</h2>
+                <span class="badge teal" id="wi-chart-badge">Sẵn sàng</span>
+              </div>
+              <div id="chart-whatif" class="plot-box"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: BACKEND & TELEMETRY HEALTH -->
+      <section id="tab-health" class="tab-pane">
+        <div class="split-grid health-split">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Benchmark Độ trễ Backend (500 Requests Anomaly Pipeline)</h2>
+              <button id="btn-run-rtt" class="btn primary">Chạy Benchmark 500 Requests</button>
+            </div>
+            <div class="panel-body">
+              <p class="muted-note">
+                Tái lập thí nghiệm Bảng II trong bài báo: gửi tuần tự 500 request qua kết nối cục bộ tới endpoint <code>/api/analytics/anomaly</code> và đối chiếu trực tiếp với ngưỡng chu kỳ điều khiển 60 giây.
+              </p>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Chỉ số độ trễ</th>
+                      <th class="num highlight">Live Localhost</th>
+                      <th class="num">Tham chiếu Bài báo</th>
+                    </tr>
+                  </thead>
+                  <tbody id="rtt-table-body">
+                    <tr><td>Requests thành công</td><td class="num mono" id="rtt-ok">-- / 500</td><td class="num mono">500 / 500</td></tr>
+                    <tr><td>Mean RTT</td><td class="num mono" id="rtt-mean">-- ms</td><td class="num mono">2.84 ms</td></tr>
+                    <tr><td>Median RTT</td><td class="num mono" id="rtt-med">-- ms</td><td class="num mono">2.61 ms</td></tr>
+                    <tr><td>p95 RTT</td><td class="num mono" id="rtt-p95">-- ms</td><td class="num mono">3.44 ms</td></tr>
+                    <tr><td>Max RTT</td><td class="num mono" id="rtt-max">-- ms</td><td class="num mono">55.51 ms</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Giám sát Độ tươi Telemetry &amp; Cảnh báo Lệch SoC (AoI Guard)</h2>
+              <span class="badge neutral">POST /api/analytics/anomaly</span>
+            </div>
+            <div class="panel-body">
+              <div class="anomaly-controls">
+                <div class="field">
+                  <div class="field-head"><label for="an-aoi">Độ trễ dữ liệu (AoI)</label><span class="mono" id="an-aoi-val">4 s</span></div>
+                  <input id="an-aoi" type="range" min="1" max="120" value="4" />
+                </div>
+                <div class="field">
+                  <div class="field-head"><label for="an-raw-soc">Telemetry thô báo về</label><span class="mono" id="an-raw-soc-val">40 kWh</span></div>
+                  <input id="an-raw-soc" type="range" min="8" max="80" value="40" />
+                </div>
+                <button id="btn-test-anomaly" class="btn secondary">Kiểm tra bất thường (DT SoC = 40 kWh)</button>
+              </div>
+              <div id="anomaly-result" class="anomaly-output">
+                <div class="empty-msg">Kéo thanh trượt AoI hoặc hạ Telemetry thô xuống 12 kWh để mô phỏng cảnh báo stale-state.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Ngăn xếp Giao thức &amp; An ninh Công nghiệp (VinUni Pilot)</h2>
+            <span class="badge neutral">IEC 62443 · Observe-Only Boundary</span>
+          </div>
+          <div class="protocol-grid" id="protocol-grid"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/js/dt_app.js?v=1"></script>
+</body>
+</html>
